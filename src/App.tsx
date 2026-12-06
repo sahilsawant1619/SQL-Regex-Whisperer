@@ -50,7 +50,6 @@ export default function App() {
 
   const [testString, setTestString] = useState("");
   const [regexFlags, setRegexFlags] = useState("g");
-  const [manualPattern, setManualPattern] = useState("");
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -448,25 +447,14 @@ export default function App() {
                     <p className="text-[#8B949E] font-mono break-words">{error}</p>
                   </div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  {history.length > 0 && !output && (
-                    <button
-                      type="button"
-                      onClick={() => handleSelectHistory(history[0])}
-                      className="px-2.5 py-1 text-xs font-medium rounded bg-[#181B20] hover:bg-[#22262C] text-[#8B949E] hover:text-[#F3F4F6] border border-[#22262C] transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      Load last saved
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={loading || !intent.trim()}
-                    onClick={() => void handleGenerate()}
-                    className="px-2.5 py-1 text-xs font-medium rounded bg-[#181B20] hover:bg-[#22262C] text-[#F3F4F6] border border-[#22262C] transition-colors duration-150 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    Retry
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  disabled={loading || !intent.trim()}
+                  onClick={() => void handleGenerate()}
+                  className="px-2.5 py-1 text-xs font-medium rounded bg-[#181B20] hover:bg-[#22262C] text-[#F3F4F6] border border-[#22262C] transition-colors duration-150 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Retry
+                </button>
               </div>
             )}
 
@@ -534,36 +522,6 @@ export default function App() {
                     </div>
                   </div>
                 </div>
-              </div>
-            )}
-
-            {!loading && !output && mode === "regex" && (
-              <div className="space-y-3">
-                <div className="border border-[#22262C] bg-[#121417] rounded-md p-3.5 space-y-2">
-                  <label
-                    htmlFor="manual-regex-pattern"
-                    className="block text-xs font-medium text-[#8B949E]"
-                  >
-                    Manual Pattern (Test locally anytime)
-                  </label>
-                  <input
-                    id="manual-regex-pattern"
-                    type="text"
-                    value={manualPattern}
-                    onChange={(e) => setManualPattern(e.target.value)}
-                    spellCheck={false}
-                    placeholder="Type a regex pattern (e.g. \\b\\d{4}-\\d{2}-\\d{2}\\b)..."
-                    className="w-full px-3 py-2 bg-[#0B0C0E] border border-[#22262C] focus:border-[#3B82F6] focus:outline-none rounded font-mono text-[13px] text-[#F3F4F6] placeholder:text-[#8B949E]/60"
-                  />
-                </div>
-                <RegexSandbox
-                  pattern={manualPattern}
-                  engine={regexEngine}
-                  testString={testString}
-                  onTestStringChange={setTestString}
-                  flags={regexFlags}
-                  onFlagsChange={setRegexFlags}
-                />
               </div>
             )}
 

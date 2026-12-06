@@ -55,6 +55,96 @@ function buildSystemInstruction(mode: "sql" | "regex", dialect: string): string 
   ].join("\n");
 }
 
+function normalizeParsedOutput(rawText: string): SynthesizedResult | null {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "")
+    .trim();
+
+  if (!cleaned) return null;
+
+  const parsed = JSON.parse(cleaned) as Partial<SynthesizedResult>;
+  if (
+    typeof parsed.query !== "string" ||
+    typeof parsed.summary !== "string" ||
+    !Array.isArray(parsed.breakdown) ||
+    typeof parsed.caveats !== "string"
+  ) {
+    return null;
+  }
+
+  return {
+    query: parsed.query.trim(),
+    summary: parsed.summary.trim(),
+    breakdown: parsed.breakdown
+      .filter(
+        (item): item is BreakdownItem =>
+          Boolean(item) && typeof item.token === "string" && typeof item.detail === "string"
+      )
+      .map((item) => ({
+        token: item.token.trim(),
+        detail: item.detail.trim(),
+      })),
+    caveats: parsed.caveats.trim(),
+  };
+}
+
+async function synthesizeWithGroq(
+  groqApiKey: string,
+  mode: "sql" | "regex",
+  dialect: string,
+  userPrompt: string
+): Promise<SynthesizedResult> {
+  const systemPrompt = [
+    buildSystemInstruction(mode, dialect),
+    "Return ONLY a valid JSON object matching this exact schema (no markdown fences, no extra keys):",
+    `{
+  "query": "string (${mode === "sql" ? "cleanly formatted SQL query without markdown fences" : "raw regex pattern without surrounding / delimiters"})",
+  "summary": "string (1-sentence technical summary)",
+  "breakdown": [{ "token": "string", "detail": "string" }],
+  "caveats": "string (indexing, performance, or edge-case notes)"
+}`,
+  ].join("\n\n");
+
+  const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${groqApiKey}`,
+    },
+    body: JSON.stringify({
+      model: "llama-3.3-70b-versatile",
+      temperature: 0.1,
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+    }),
+  });
+
+  const payload = (await response.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+    error?: { message?: string };
+  };
+
+  if (!response.ok) {
+    const errMsg = payload?.error?.message || `Groq API failed with status ${response.status}.`;
+    const err = new Error(errMsg) as Error & { status?: number };
+    err.status = response.status;
+    throw err;
+  }
+
+  const content = payload?.choices?.[0]?.message?.content ?? "";
+  const normalized = normalizeParsedOutput(content);
+  if (!normalized) {
+    throw new Error("Groq fallback returned an unexpected response structure.");
+  }
+
+  return normalized;
+}
+
 export async function synthesizeQuery(
   rawBody: GenerateRequestBody
 ): Promise<SynthesizeOutcome> {
@@ -90,24 +180,18 @@ export async function synthesizeQuery(
     };
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
+  const geminiApiKey = process.env.GEMINI_API_KEY;
+  const groqApiKey = process.env.GROQ_API_KEY;
+
+  if (!geminiApiKey && !groqApiKey) {
     return {
       status: 500,
       body: {
-        error: "Gemini API key is not configured on the server. Set GEMINI_API_KEY in environment variables.",
+        error:
+          "No AI API key configured on the server. Set GEMINI_API_KEY (or GROQ_API_KEY as fallback) in environment variables.",
       },
     };
   }
-
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build",
-      },
-    },
-  });
 
   const userPromptParts = [
     `Mode: ${mode.toUpperCase()}`,
@@ -121,139 +205,126 @@ export async function synthesizeQuery(
     );
   }
 
-  const modelSequence = [
-    "gemini-4-hydrogen",
-    "gemini-3.1-flash-lite",
-    "gemini-3.1-flash-lite",
-  ];
-  const backoffMs = [400, 800];
-
-  const isTransientError = (status: number, message: string): boolean => {
-    if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
-      return true;
-    }
-    const lower = message.toLowerCase();
-    return (
-      lower.includes("high demand") ||
-      lower.includes("unavailable") ||
-      lower.includes("resource_exhausted") ||
-      lower.includes("temporarily") ||
-      lower.includes("overloaded") ||
-      lower.includes("timeout")
-    );
-  };
-
+  const userPrompt = userPromptParts.join("\n\n");
   let lastError: unknown = null;
 
-  for (let attempt = 0; attempt < modelSequence.length; attempt += 1) {
-    const model = modelSequence[attempt];
-    try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: userPromptParts.join("\n\n"),
-        config: {
-          systemInstruction: buildSystemInstruction(mode, dialect),
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              query: {
-                type: Type.STRING,
-                description:
-                  mode === "sql"
-                    ? "Cleanly formatted, production-ready SQL query without markdown fences."
-                    : "Clean, raw regular expression pattern without surrounding / delimiters or markdown fences.",
-              },
-              summary: {
-                type: Type.STRING,
-                description:
-                  "A concise 1-sentence technical summary of what the query or regex does.",
-              },
-              breakdown: {
-                type: Type.ARRAY,
-                description:
-                  "Ordered breakdown mapping each SQL clause or Regex token to its plain-English explanation.",
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    token: {
-                      type: Type.STRING,
-                      description: "The SQL clause, keyword expression, or Regex token/group.",
+  if (geminiApiKey) {
+    const ai = new GoogleGenAI({
+      apiKey: geminiApiKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+
+    const modelSequence = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"];
+    const backoffMs = 400;
+
+    const isTransientError = (status: number, message: string): boolean => {
+      if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+        return true;
+      }
+      const lower = message.toLowerCase();
+      return (
+        lower.includes("high demand") ||
+        lower.includes("unavailable") ||
+        lower.includes("resource_exhausted") ||
+        lower.includes("temporarily") ||
+        lower.includes("overloaded") ||
+        lower.includes("timeout")
+      );
+    };
+
+    for (let attempt = 0; attempt < modelSequence.length; attempt += 1) {
+      const model = modelSequence[attempt];
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: userPrompt,
+          config: {
+            systemInstruction: buildSystemInstruction(mode, dialect),
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                query: {
+                  type: Type.STRING,
+                  description:
+                    mode === "sql"
+                      ? "Cleanly formatted, production-ready SQL query without markdown fences."
+                      : "Clean, raw regular expression pattern without surrounding / delimiters or markdown fences.",
+                },
+                summary: {
+                  type: Type.STRING,
+                  description:
+                    "A concise 1-sentence technical summary of what the query or regex does.",
+                },
+                breakdown: {
+                  type: Type.ARRAY,
+                  description:
+                    "Ordered breakdown mapping each SQL clause or Regex token to its plain-English explanation.",
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      token: {
+                        type: Type.STRING,
+                        description: "The SQL clause, keyword expression, or Regex token/group.",
+                      },
+                      detail: {
+                        type: Type.STRING,
+                        description:
+                          "Clear plain-English technical explanation of this token or clause.",
+                      },
                     },
-                    detail: {
-                      type: Type.STRING,
-                      description:
-                        "Clear plain-English technical explanation of this token or clause.",
-                    },
+                    required: ["token", "detail"],
                   },
-                  required: ["token", "detail"],
+                },
+                caveats: {
+                  type: Type.STRING,
+                  description:
+                    "Important indexing, performance, engine compatibility, or edge-case notes.",
                 },
               },
-              caveats: {
-                type: Type.STRING,
-                description:
-                  "Important indexing, performance, engine compatibility, or edge-case notes.",
-              },
+              required: ["query", "summary", "breakdown", "caveats"],
             },
-            required: ["query", "summary", "breakdown", "caveats"],
           },
-        },
-      });
+        });
 
-      const rawText = (response.text ?? "").trim();
-      if (!rawText) {
-        return {
-          status: 502,
-          body: { error: "Model returned an empty response. Please try again." },
-        };
+        const normalized = normalizeParsedOutput(response.text ?? "");
+        if (!normalized) {
+          throw new Error("Gemini returned an empty or malformed response.");
+        }
+
+        return { status: 200, body: normalized };
+      } catch (err: unknown) {
+        lastError = err;
+        const errorObj = err as { status?: number; message?: string };
+        const status = typeof errorObj?.status === "number" ? errorObj.status : 500;
+        const message = errorObj?.message || "";
+
+        if (attempt < modelSequence.length - 1 && isTransientError(status, message)) {
+          await new Promise((resolve) => setTimeout(resolve, backoffMs));
+          continue;
+        }
+        break;
       }
+    }
+  }
 
-      const parsed = JSON.parse(rawText) as SynthesizedResult;
-      if (
-        typeof parsed.query !== "string" ||
-        typeof parsed.summary !== "string" ||
-        !Array.isArray(parsed.breakdown) ||
-        typeof parsed.caveats !== "string"
-      ) {
-        return {
-          status: 502,
-          body: { error: "Model response did not match the expected structure." },
-        };
-      }
-
-      const normalized: SynthesizedResult = {
-        query: parsed.query.trim(),
-        summary: parsed.summary.trim(),
-        breakdown: parsed.breakdown
-          .filter(
-            (item): item is BreakdownItem =>
-              Boolean(item) && typeof item.token === "string" && typeof item.detail === "string"
-          )
-          .map((item) => ({
-            token: item.token.trim(),
-            detail: item.detail.trim(),
-          })),
-        caveats: parsed.caveats.trim(),
-      };
-
-      return { status: 200, body: normalized };
-    } catch (err: unknown) {
-      lastError = err;
-      const errorObj = err as { status?: number; message?: string };
-      const status = typeof errorObj?.status === "number" ? errorObj.status : 500;
-      const message = errorObj?.message || "";
-
-      if (attempt < modelSequence.length - 1 && isTransientError(status, message)) {
-        await new Promise((resolve) => setTimeout(resolve, backoffMs[attempt]));
-        continue;
-      }
-      break;
+  // Real LLM fallback via Groq when Gemini fails or is unconfigured
+  if (groqApiKey) {
+    try {
+      const groqResult = await synthesizeWithGroq(groqApiKey, mode, dialect, userPrompt);
+      return { status: 200, body: groqResult };
+    } catch (groqErr: unknown) {
+      lastError = groqErr;
     }
   }
 
   const errorObj = lastError as { status?: number; message?: string };
   const status = typeof errorObj?.status === "number" ? errorObj.status : 500;
-  let rawMessage = errorObj?.message || "Failed to synthesize output from Gemini.";
+  let rawMessage = errorObj?.message || "Failed to synthesize output.";
 
   try {
     const parsedErr = JSON.parse(rawMessage) as { error?: { message?: string } };
@@ -268,7 +339,7 @@ export async function synthesizeQuery(
     return {
       status: 400,
       body: {
-        error: "Invalid request or Gemini API key. Check your GEMINI_API_KEY configuration.",
+        error: "Invalid request or API key. Check your GEMINI_API_KEY / GROQ_API_KEY configuration.",
       },
     };
   }
@@ -276,7 +347,7 @@ export async function synthesizeQuery(
     return {
       status: 403,
       body: {
-        error: "Permission denied by Gemini API. Verify your GEMINI_API_KEY configuration.",
+        error: "Permission denied by AI provider. Verify your API key configuration.",
       },
     };
   }
@@ -284,13 +355,19 @@ export async function synthesizeQuery(
     return {
       status: 429,
       body: {
-        error: "Rate limit or quota exceeded on Gemini API. Please retry shortly.",
+        error: groqApiKey
+          ? "Both Gemini and Groq rate limits were exceeded. Please retry shortly."
+          : "Gemini rate limit or high demand reached. Retry shortly or add GROQ_API_KEY in environment variables for automatic fallback.",
       },
     };
   }
 
   return {
     status: status >= 400 && status < 600 ? status : 500,
-    body: { error: rawMessage },
+    body: {
+      error: groqApiKey
+        ? rawMessage
+        : `${rawMessage} (Tip: add GROQ_API_KEY in environment variables for automatic Groq fallback.)`,
+    },
   };
 }
