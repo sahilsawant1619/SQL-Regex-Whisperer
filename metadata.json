@@ -1,0 +1,6 @@
+{
+  "name": "SQL & Regex Whisperer",
+  "description": "Precision developer utility for synthesizing SQL queries and regular expressions from natural language with step-by-step breakdowns and live regex testing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
