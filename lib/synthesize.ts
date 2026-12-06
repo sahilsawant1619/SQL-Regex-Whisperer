@@ -121,138 +121,176 @@ export async function synthesizeQuery(
     );
   }
 
-  try {
-    const response = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
-      contents: userPromptParts.join("\n\n"),
-      config: {
-        systemInstruction: buildSystemInstruction(mode, dialect),
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            query: {
-              type: Type.STRING,
-              description:
-                mode === "sql"
-                  ? "Cleanly formatted, production-ready SQL query without markdown fences."
-                  : "Clean, raw regular expression pattern without surrounding / delimiters or markdown fences.",
-            },
-            summary: {
-              type: Type.STRING,
-              description:
-                "A concise 1-sentence technical summary of what the query or regex does.",
-            },
-            breakdown: {
-              type: Type.ARRAY,
-              description:
-                "Ordered breakdown mapping each SQL clause or Regex token to its plain-English explanation.",
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  token: {
-                    type: Type.STRING,
-                    description: "The SQL clause, keyword expression, or Regex token/group.",
+  const modelSequence = [
+    "gemini-4-hydrogen",
+    "gemini-3.1-flash-lite",
+    "gemini-3.1-flash-lite",
+  ];
+  const backoffMs = [400, 800];
+
+  const isTransientError = (status: number, message: string): boolean => {
+    if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+      return true;
+    }
+    const lower = message.toLowerCase();
+    return (
+      lower.includes("high demand") ||
+      lower.includes("unavailable") ||
+      lower.includes("resource_exhausted") ||
+      lower.includes("temporarily") ||
+      lower.includes("overloaded") ||
+      lower.includes("timeout")
+    );
+  };
+
+  let lastError: unknown = null;
+
+  for (let attempt = 0; attempt < modelSequence.length; attempt += 1) {
+    const model = modelSequence[attempt];
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: userPromptParts.join("\n\n"),
+        config: {
+          systemInstruction: buildSystemInstruction(mode, dialect),
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              query: {
+                type: Type.STRING,
+                description:
+                  mode === "sql"
+                    ? "Cleanly formatted, production-ready SQL query without markdown fences."
+                    : "Clean, raw regular expression pattern without surrounding / delimiters or markdown fences.",
+              },
+              summary: {
+                type: Type.STRING,
+                description:
+                  "A concise 1-sentence technical summary of what the query or regex does.",
+              },
+              breakdown: {
+                type: Type.ARRAY,
+                description:
+                  "Ordered breakdown mapping each SQL clause or Regex token to its plain-English explanation.",
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    token: {
+                      type: Type.STRING,
+                      description: "The SQL clause, keyword expression, or Regex token/group.",
+                    },
+                    detail: {
+                      type: Type.STRING,
+                      description:
+                        "Clear plain-English technical explanation of this token or clause.",
+                    },
                   },
-                  detail: {
-                    type: Type.STRING,
-                    description:
-                      "Clear plain-English technical explanation of this token or clause.",
-                  },
+                  required: ["token", "detail"],
                 },
-                required: ["token", "detail"],
+              },
+              caveats: {
+                type: Type.STRING,
+                description:
+                  "Important indexing, performance, engine compatibility, or edge-case notes.",
               },
             },
-            caveats: {
-              type: Type.STRING,
-              description:
-                "Important indexing, performance, engine compatibility, or edge-case notes.",
-            },
+            required: ["query", "summary", "breakdown", "caveats"],
           },
-          required: ["query", "summary", "breakdown", "caveats"],
         },
-      },
-    });
+      });
 
-    const rawText = (response.text ?? "").trim();
-    if (!rawText) {
-      return {
-        status: 502,
-        body: { error: "Model returned an empty response. Please try again." },
-      };
-    }
-
-    const parsed = JSON.parse(rawText) as SynthesizedResult;
-    if (
-      typeof parsed.query !== "string" ||
-      typeof parsed.summary !== "string" ||
-      !Array.isArray(parsed.breakdown) ||
-      typeof parsed.caveats !== "string"
-    ) {
-      return {
-        status: 502,
-        body: { error: "Model response did not match the expected structure." },
-      };
-    }
-
-    const normalized: SynthesizedResult = {
-      query: parsed.query.trim(),
-      summary: parsed.summary.trim(),
-      breakdown: parsed.breakdown
-        .filter(
-          (item): item is BreakdownItem =>
-            Boolean(item) && typeof item.token === "string" && typeof item.detail === "string"
-        )
-        .map((item) => ({
-          token: item.token.trim(),
-          detail: item.detail.trim(),
-        })),
-      caveats: parsed.caveats.trim(),
-    };
-
-    return { status: 200, body: normalized };
-  } catch (err: unknown) {
-    const errorObj = err as { status?: number; message?: string };
-    const status = typeof errorObj?.status === "number" ? errorObj.status : 500;
-    let rawMessage = errorObj?.message || "Failed to synthesize output from Gemini.";
-
-    try {
-      const parsedErr = JSON.parse(rawMessage) as { error?: { message?: string } };
-      if (parsedErr?.error?.message) {
-        rawMessage = parsedErr.error.message;
+      const rawText = (response.text ?? "").trim();
+      if (!rawText) {
+        return {
+          status: 502,
+          body: { error: "Model returned an empty response. Please try again." },
+        };
       }
-    } catch {
-      // Keep rawMessage as-is when not JSON
-    }
 
-    if (status === 400 || rawMessage.includes("API_KEY_INVALID")) {
-      return {
-        status: 400,
-        body: {
-          error: "Invalid request or Gemini API key. Check your GEMINI_API_KEY configuration.",
-        },
-      };
-    }
-    if (status === 403 || rawMessage.includes("PERMISSION_DENIED")) {
-      return {
-        status: 403,
-        body: {
-          error: "Permission denied by Gemini API. Verify your GEMINI_API_KEY configuration.",
-        },
-      };
-    }
-    if (status === 429 || rawMessage.includes("RESOURCE_EXHAUSTED")) {
-      return {
-        status: 429,
-        body: {
-          error: "Rate limit or quota exceeded on Gemini API. Please retry shortly.",
-        },
-      };
-    }
+      const parsed = JSON.parse(rawText) as SynthesizedResult;
+      if (
+        typeof parsed.query !== "string" ||
+        typeof parsed.summary !== "string" ||
+        !Array.isArray(parsed.breakdown) ||
+        typeof parsed.caveats !== "string"
+      ) {
+        return {
+          status: 502,
+          body: { error: "Model response did not match the expected structure." },
+        };
+      }
 
+      const normalized: SynthesizedResult = {
+        query: parsed.query.trim(),
+        summary: parsed.summary.trim(),
+        breakdown: parsed.breakdown
+          .filter(
+            (item): item is BreakdownItem =>
+              Boolean(item) && typeof item.token === "string" && typeof item.detail === "string"
+          )
+          .map((item) => ({
+            token: item.token.trim(),
+            detail: item.detail.trim(),
+          })),
+        caveats: parsed.caveats.trim(),
+      };
+
+      return { status: 200, body: normalized };
+    } catch (err: unknown) {
+      lastError = err;
+      const errorObj = err as { status?: number; message?: string };
+      const status = typeof errorObj?.status === "number" ? errorObj.status : 500;
+      const message = errorObj?.message || "";
+
+      if (attempt < modelSequence.length - 1 && isTransientError(status, message)) {
+        await new Promise((resolve) => setTimeout(resolve, backoffMs[attempt]));
+        continue;
+      }
+      break;
+    }
+  }
+
+  const errorObj = lastError as { status?: number; message?: string };
+  const status = typeof errorObj?.status === "number" ? errorObj.status : 500;
+  let rawMessage = errorObj?.message || "Failed to synthesize output from Gemini.";
+
+  try {
+    const parsedErr = JSON.parse(rawMessage) as { error?: { message?: string } };
+    if (parsedErr?.error?.message) {
+      rawMessage = parsedErr.error.message;
+    }
+  } catch {
+    // Keep rawMessage as-is when not JSON
+  }
+
+  if (status === 400 || rawMessage.includes("API_KEY_INVALID")) {
     return {
-      status: status >= 400 && status < 600 ? status : 500,
-      body: { error: rawMessage },
+      status: 400,
+      body: {
+        error: "Invalid request or Gemini API key. Check your GEMINI_API_KEY configuration.",
+      },
     };
   }
+  if (status === 403 || rawMessage.includes("PERMISSION_DENIED")) {
+    return {
+      status: 403,
+      body: {
+        error: "Permission denied by Gemini API. Verify your GEMINI_API_KEY configuration.",
+      },
+    };
+  }
+  if (status === 429 || rawMessage.includes("RESOURCE_EXHAUSTED")) {
+    return {
+      status: 429,
+      body: {
+        error: "Rate limit or quota exceeded on Gemini API. Please retry shortly.",
+      },
+    };
+  }
+
+  return {
+    status: status >= 400 && status < 600 ? status : 500,
+    body: { error: rawMessage },
+  };
 }
